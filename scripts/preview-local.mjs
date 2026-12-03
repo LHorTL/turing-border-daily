@@ -15,17 +15,46 @@ const { createApiRouter } = await import('../src/server/routes/api.ts');
 
 // In-memory Redis matching @devvit/web/server redis semantics (returns undefined on missing key!)
 const kv = new Map();
+const kvExpiry = new Map();
 const mockComments = [];
+
+function pruneIfExpired(key) {
+  const exp = kvExpiry.get(key);
+  if (exp !== undefined && Date.now() >= exp) {
+    kv.delete(key);
+    kvExpiry.delete(key);
+  }
+}
 
 const mockRedis = {
   async get(key) {
+    pruneIfExpired(key);
     return kv.has(key) ? kv.get(key) : undefined;
   },
-  async set(key, value) {
+  async set(key, value, options) {
+    pruneIfExpired(key);
+    if (options?.nx && kv.has(key)) {
+      return '';
+    }
+    if (options?.xx && !kv.has(key)) {
+      return '';
+    }
     kv.set(key, String(value));
+    if (options?.expiration instanceof Date) {
+      kvExpiry.set(key, options.expiration.getTime());
+    } else {
+      kvExpiry.delete(key);
+    }
     return 'OK';
   },
+  async del(...keys) {
+    for (const key of keys) {
+      kv.delete(key);
+      kvExpiry.delete(key);
+    }
+  },
   async incrBy(key, delta) {
+    pruneIfExpired(key);
     const cur = kv.has(key) ? Number.parseInt(kv.get(key), 10) || 0 : 0;
     const next = cur + delta;
     kv.set(key, String(next));
@@ -37,10 +66,25 @@ const mockReddit = {
   async getCurrentUsername() {
     return process.env.PREVIEW_USERNAME || 'local_inspector';
   },
-  async submitComment({ id, text }) {
+  async submitComment({ id, text, runAs = 'USER' }) {
     const commentId = `t1_local_${mockComments.length + 1}`;
-    mockComments.push({ id: commentId, postId: id, text, createdAt: new Date().toISOString() });
-    return { id: commentId };
+    const record = {
+      id: commentId,
+      parentId: id,
+      runAs,
+      distinguished: false,
+      stickied: false,
+      text,
+      createdAt: new Date().toISOString(),
+    };
+    mockComments.push(record);
+    return {
+      id: commentId,
+      async distinguish(makeSticky = false) {
+        record.distinguished = true;
+        record.stickied = Boolean(makeSticky);
+      },
+    };
   },
   async submitCustomPost({ title }) {
     return { id: `t3_local_${Date.now()}`, title };

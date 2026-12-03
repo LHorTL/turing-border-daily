@@ -12,7 +12,8 @@ const internal = new Hono();
 const api = createApiRouter({
   redis: {
     get: (key) => redis.get(key),
-    set: (key, value) => redis.set(key, value),
+    set: (key, value, options) => redis.set(key, value, options),
+    del: (...keys) => redis.del(...keys),
     incrBy: (key, value) => redis.incrBy(key, value),
   },
   reddit: {
@@ -21,7 +22,7 @@ const api = createApiRouter({
       reddit.submitComment({
         id: opts.id as `t3_${string}` | `t1_${string}`,
         text: opts.text,
-        runAs: 'USER',
+        runAs: opts.runAs ?? 'USER',
       }),
     submitCustomPost: (opts) => reddit.submitCustomPost(opts),
   },

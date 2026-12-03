@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { BORDER_MANUAL } from '../../shared/rules';
+import { formatReceiptWithNote, validateShareNote } from '../../shared/shareNote';
 import type {
   ArchiveDateSummary,
   DailyPayload,
@@ -25,6 +26,7 @@ import {
   toPublicSession,
 } from '../core/interrogation';
 import {
+  ensurePinnedSummaryComment,
   loadCommunityStats,
   loadSession,
   loadUserStats,
@@ -116,7 +118,9 @@ export function createApiRouter(runtime: AppRuntime): Hono {
 
     const allowedDates = getAllowedPracticeDates(todayStr);
     const [community, userStats, archiveSessions] = await Promise.all([
-      loadCommunityStats(runtime.redis, dateStr),
+      loadCommunityStats(runtime.redis, dateStr, {
+        includeRuleDistribution: Boolean(session.solved),
+      }),
       loadUserStats(runtime.redis, userKey, username),
       Promise.all(allowedDates.map((d) => loadSession(runtime.redis, userKey, d))),
     ]);
@@ -277,7 +281,7 @@ export function createApiRouter(runtime: AppRuntime): Hono {
     // Idempotent Daily Solve Lock: never double-count Redis votes or streak!
     if (session.solved && session.verdict) {
       const [community, userStats] = await Promise.all([
-        loadCommunityStats(runtime.redis, dateStr),
+        loadCommunityStats(runtime.redis, dateStr, { includeRuleDistribution: true }),
         loadUserStats(runtime.redis, userKey, username),
       ]);
       return c.json({
@@ -296,12 +300,14 @@ export function createApiRouter(runtime: AppRuntime): Hono {
     let percentile: number | null;
 
     if (!isPractice) {
+      const citedRules = session.citations.map((cit) => cit.ruleCode);
       const voteRes = await recordDailyCommunityVote(
         runtime.redis,
         dateStr,
         body.decision,
         correct,
-        score
+        score,
+        citedRules
       );
       community = voteRes.community;
       percentile = voteRes.percentile;
@@ -313,7 +319,9 @@ export function createApiRouter(runtime: AppRuntime): Hono {
         correct
       );
     } else {
-      community = await loadCommunityStats(runtime.redis, dateStr);
+      community = await loadCommunityStats(runtime.redis, dateStr, {
+        includeRuleDistribution: true,
+      });
       userStats = await loadUserStats(runtime.redis, userKey, username);
       percentile = null;
     }
@@ -341,7 +349,7 @@ export function createApiRouter(runtime: AppRuntime): Hono {
 
   api.post('/share-comment', async (c) => {
     const todayStr = getToday();
-    let body: { dateStr?: string } = {};
+    let body: { dateStr?: string; note?: string } = {};
     try {
       body = await c.req.json();
     } catch {
@@ -351,7 +359,7 @@ export function createApiRouter(runtime: AppRuntime): Hono {
     const resolved = resolveTargetDate(body.dateStr, todayStr);
     if (resolved.error) return c.json({ error: resolved.error }, 400);
 
-    const { dateStr } = resolved;
+    const { dateStr, isPractice } = resolved;
     const { userKey } = await resolveUserIdentity(runtime);
     const session = await loadSession(runtime.redis, userKey, dateStr);
 
@@ -364,9 +372,30 @@ export function createApiRouter(runtime: AppRuntime): Hono {
         shared: true,
         alreadyShared: true,
         commentId: session.verdict.sharedCommentId,
-        receiptText: session.verdict.receiptText,
+        pinnedCommentId: session.verdict.pinnedCommentId,
+        repliedToPinned: Boolean(session.verdict.sharedToPinnedThread),
+        note: session.verdict.sharedNote ?? '',
+        receiptText: formatReceiptWithNote(session.verdict.receiptText, session.verdict.sharedNote),
       });
     }
+
+    const secret = generateDailyCase(dateStr);
+    const noteValidation = validateShareNote(body.note, {
+      suspectName: secret.name,
+      trueId: secret.trueId,
+      passId: secret.passId,
+    });
+    if (!noteValidation.ok) {
+      return c.json(
+        {
+          error: noteValidation.error,
+          code: 'INVALID_SHARE_NOTE',
+        },
+        400
+      );
+    }
+
+    const finalReceiptText = formatReceiptWithNote(session.verdict.receiptText, noteValidation.note);
 
     const postId = runtime.getContext().postId;
     if (!postId) {
@@ -374,24 +403,56 @@ export function createApiRouter(runtime: AppRuntime): Hono {
         shared: false,
         fallbackCopyOnly: true,
         message: 'No active Reddit thread detected — copy your spoiler-free receipt below.',
-        receiptText: session.verdict.receiptText,
+        note: noteValidation.note,
+        receiptText: finalReceiptText,
       });
     }
 
+    const threadDateStr = isPractice ? todayStr : dateStr;
+    let pinnedCommentId: string | null = null;
+    try {
+      const ensured = await ensurePinnedSummaryComment({
+        redis: runtime.redis,
+        reddit: runtime.reddit,
+        postId,
+        caseNumber: getCaseNumber(threadDateStr),
+        dateStr: threadDateStr,
+        waitMs: runtime.pinnedLockWaitMs,
+      });
+      pinnedCommentId = ensured.pinnedCommentId;
+    } catch (err) {
+      console.warn('Lazy pinned comment creation failed; falling back to top-level post comment:', err);
+      pinnedCommentId = null;
+    }
+
+    const replyTargetId = pinnedCommentId ?? postId;
+    const repliedToPinned = Boolean(pinnedCommentId);
+
     try {
       const comment = await runtime.reddit.submitComment({
-        id: postId,
-        text: session.verdict.receiptText,
+        id: replyTargetId,
+        text: finalReceiptText,
+        runAs: 'USER',
       });
       session.verdict.commentShared = true;
       session.verdict.sharedCommentId = comment.id;
+      if (noteValidation.note) {
+        session.verdict.sharedNote = noteValidation.note;
+      }
+      session.verdict.sharedToPinnedThread = repliedToPinned;
+      if (pinnedCommentId) {
+        session.verdict.pinnedCommentId = pinnedCommentId;
+      }
       await saveSession(runtime.redis, userKey, dateStr, session);
 
       return c.json({
         shared: true,
         alreadyShared: false,
         commentId: comment.id,
-        receiptText: session.verdict.receiptText,
+        pinnedCommentId: pinnedCommentId ?? undefined,
+        repliedToPinned,
+        note: noteValidation.note,
+        receiptText: finalReceiptText,
       });
     } catch (err) {
       const detail = err instanceof Error ? err.message : 'Unable to submit Reddit comment.';
@@ -400,7 +461,8 @@ export function createApiRouter(runtime: AppRuntime): Hono {
           shared: false,
           fallbackCopyOnly: true,
           message: detail,
-          receiptText: session.verdict.receiptText,
+          note: noteValidation.note,
+          receiptText: finalReceiptText,
         },
         200
       );

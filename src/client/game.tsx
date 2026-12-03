@@ -2,6 +2,11 @@ import './index.css';
 
 import { StrictMode, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
+import {
+  SHARE_NOTE_MAX_LENGTH,
+  formatReceiptWithNote,
+  validateShareNote,
+} from '../shared/shareNote';
 import type {
   DailyPayload,
   RuleCode,
@@ -20,12 +25,18 @@ function GameApp() {
   const [statusNotice, setStatusNotice] = useState<{ kind: 'ok' | 'err' | 'warn'; text: string } | null>(null);
   const [copiedReceipt, setCopiedReceipt] = useState<boolean>(false);
   const [sharingComment, setSharingComment] = useState<boolean>(false);
+  const [shareNote, setShareNote] = useState<string>('');
+  const [shareNoteError, setShareNoteError] = useState<string | null>(null);
+  const [politeAnnouncement, setPoliteAnnouncement] = useState<string>('');
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+  const shareNoteInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadCase = useCallback(async (dateStr?: string) => {
     setBusy(true);
     setStatusNotice(null);
     setCopiedReceipt(false);
+    setShareNoteError(null);
+    setPoliteAnnouncement('');
     try {
       const qs = dateStr ? `?date=${encodeURIComponent(dateStr)}` : '';
       const res = await fetch(`/api/daily${qs}`);
@@ -36,6 +47,7 @@ function GameApp() {
       setData(payload);
       setSelectedDate(payload.dateStr);
       setPinnedFieldId(payload.suspect.pinnableFields[0]?.id ?? '');
+      setShareNote(payload.session.verdict?.sharedNote ?? '');
     } catch (err) {
       setStatusNotice({
         kind: 'err',
@@ -204,27 +216,87 @@ function GameApp() {
     }
   };
 
+  const getNoteValidationCtx = (payload: DailyPayload) => ({
+    suspectName: payload.suspect.name,
+    trueId: payload.session.verdict?.xray.trueId,
+    passId: payload.suspect.passId,
+  });
+
+  const handleShareNoteChange = (rawValue: string) => {
+    const singleLine = rawValue.replace(/[\r\n]+/g, ' ');
+    setShareNote(singleLine);
+    setCopiedReceipt(false);
+    if (shareNoteError && data) {
+      const check = validateShareNote(singleLine, getNoteValidationCtx(data));
+      if (check.ok) {
+        setShareNoteError(null);
+        setPoliteAnnouncement('');
+      }
+    }
+  };
+
+  const handleShareNoteBlur = () => {
+    if (!data || !shareNote.trim()) {
+      setShareNoteError(null);
+      return;
+    }
+    const check = validateShareNote(shareNote, getNoteValidationCtx(data));
+    if (!check.ok) {
+      setShareNoteError(check.error);
+      setPoliteAnnouncement(`Debrief note error: ${check.error}`);
+    } else {
+      setShareNoteError(null);
+    }
+  };
+
   const handleShareComment = async () => {
     if (!data || sharingComment || !data.session.verdict) return;
+    if (data.session.verdict.commentShared) return;
+
+    const noteCheck = validateShareNote(shareNote, getNoteValidationCtx(data));
+    if (!noteCheck.ok) {
+      setShareNoteError(noteCheck.error);
+      setPoliteAnnouncement(`Debrief note error: ${noteCheck.error}`);
+      shareNoteInputRef.current?.focus();
+      return;
+    }
+
+    setShareNoteError(null);
     setSharingComment(true);
     setStatusNotice(null);
     try {
       const res = await fetch('/api/share-comment', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dateStr: data.dateStr }),
+        body: JSON.stringify({
+          dateStr: data.dateStr,
+          note: noteCheck.note || undefined,
+        }),
       });
       const out = (await res.json()) as {
         shared?: boolean;
         commentId?: string;
+        pinnedCommentId?: string;
+        repliedToPinned?: boolean;
+        note?: string;
         fallbackCopyOnly?: boolean;
         message?: string;
         receiptText?: string;
         error?: string;
+        code?: string;
       };
-      if (!res.ok) throw new Error(out.error || 'Share failed.');
+      if (!res.ok) {
+        if (out.code === 'INVALID_SHARE_NOTE' && out.error) {
+          setShareNoteError(out.error);
+          setPoliteAnnouncement(`Debrief note error: ${out.error}`);
+          shareNoteInputRef.current?.focus();
+          return;
+        }
+        throw new Error(out.error || 'Share failed.');
+      }
 
       if (out.shared) {
+        setShareNote(out.note ?? noteCheck.note);
         setData((prev) => {
           if (!prev || !prev.session.verdict) return prev;
           return {
@@ -235,13 +307,18 @@ function GameApp() {
                 ...prev.session.verdict,
                 commentShared: true,
                 sharedCommentId: out.commentId,
+                sharedNote: out.note || undefined,
+                sharedToPinnedThread: out.repliedToPinned,
+                pinnedCommentId: out.pinnedCommentId,
               },
             },
           };
         });
         setStatusNotice({
           kind: 'ok',
-          text: 'Spoiler-free receipt posted to the Reddit thread.',
+          text: out.repliedToPinned
+            ? 'Spoiler-free receipt posted as a reply under the pinned daily debrief thread.'
+            : 'Spoiler-free receipt posted to the Reddit thread.',
         });
       } else {
         if (out.receiptText && navigator.clipboard) {
@@ -263,12 +340,16 @@ function GameApp() {
     }
   };
 
-  const handleCopyReceipt = async () => {
-    const text = data?.session.verdict?.receiptText;
-    if (!text) return;
+  const handleShareCommentSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void handleShareComment();
+  };
+
+  const handleCopyReceipt = async (receiptText: string) => {
+    if (!receiptText) return;
     try {
       if (navigator.clipboard) {
-        await navigator.clipboard.writeText(text);
+        await navigator.clipboard.writeText(receiptText);
       }
       setCopiedReceipt(true);
       setStatusNotice({ kind: 'ok', text: 'Spoiler-free receipt copied to clipboard.' });
@@ -281,6 +362,9 @@ function GameApp() {
     if (!data || !data.isPractice || busy) return;
     setBusy(true);
     setStatusNotice(null);
+    setShareNote('');
+    setShareNoteError(null);
+    setPoliteAnnouncement('');
     try {
       const res = await fetch('/api/reset-practice', {
         method: 'POST',
@@ -289,7 +373,15 @@ function GameApp() {
       });
       const out = (await res.json()) as { error?: string; session?: DailyPayload['session'] };
       if (!res.ok || !out.session) throw new Error(out.error || 'Reset failed.');
-      setData((prev) => (prev ? { ...prev, session: out.session! } : prev));
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              session: out.session!,
+              community: { ...prev.community, ruleDistribution: undefined },
+            }
+          : prev
+      );
     } catch (err) {
       setStatusNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Reset failed.' });
     } finally {
@@ -314,9 +406,30 @@ function GameApp() {
   const verdict = session.verdict;
 
   const nextUnsolvedArchive = archiveDates.find((a) => !a.isToday && !a.solved) ?? archiveDates[1];
+  const playerCitedRuleSet = new Set<RuleCode>(session.citations.map((c) => c.ruleCode));
+  const ruleDistribution = session.solved ? community.ruleDistribution : undefined;
+  const maxRuleCount =
+    ruleDistribution && ruleDistribution.rules.length > 0
+      ? Math.max(...ruleDistribution.rules.map((r) => r.count))
+      : 0;
+
+  const activePreviewNote = verdict?.commentShared
+    ? (verdict.sharedNote ?? '')
+    : (() => {
+        if (!verdict || !shareNote.trim()) return '';
+        const check = validateShareNote(shareNote, getNoteValidationCtx(data));
+        return check.ok ? check.note : '';
+      })();
+
+  const displayedReceiptText = verdict
+    ? formatReceiptWithNote(verdict.receiptText, activePreviewNote)
+    : '';
 
   return (
     <div className="min-h-screen w-full bg-white text-[#18181b] overflow-x-hidden">
+      <div className="visually-hidden" aria-live="polite">
+        {politeAnnouncement}
+      </div>
       <div className="max-w-[1280px] mx-auto px-3.5 sm:px-6 py-4 space-y-4">
         {/* Minimal-White Swiss Header Anchor */}
         <header className="pb-3 border-b border-[#e6e8ec] flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
@@ -848,39 +961,112 @@ function GameApp() {
                     </div>
                   </div>
 
-                  {/* Live Community Consensus Split */}
-                  <div className="px-4 py-3 space-y-1.5">
-                    {community.total > 0 ? (
-                      <>
-                        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-xs mono-nums">
-                          <span className="font-semibold text-[#18181b]">
-                            Community Consensus: PURGE {community.purgePct}% · PASS {community.passPct}%
+                  {/* Live Community Consensus Split + Post-Verdict Clue Rule Distribution */}
+                  <div className="px-4 py-3 space-y-3">
+                    <div className="space-y-1.5">
+                      {community.total > 0 ? (
+                        <>
+                          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-xs mono-nums">
+                            <span className="font-semibold text-[#18181b]">
+                              Community Consensus: PURGE {community.purgePct}% · PASS {community.passPct}%
+                            </span>
+                            <span className="text-[#52525b]">
+                              {community.total} {community.total === 1 ? 'inspector' : 'inspectors'} · {community.accuracyPct}% accurate
+                            </span>
+                          </div>
+                          <div className="w-full h-2.5 rounded-[4px] bg-[#f3f4f6] border border-[#e6e8ec] overflow-hidden flex">
+                            <div
+                              className="h-full bg-[#b91c1c]"
+                              style={{ width: `${community.purgePct}%` }}
+                            />
+                            <div
+                              className="h-full bg-[#047857]"
+                              style={{ width: `${community.passPct}%` }}
+                            />
+                          </div>
+                        </>
+                      ) : (
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-[#52525b]">
+                            {data.isPractice
+                              ? 'Archive Practice — Live subreddit consensus tracks today’s Daily Check'
+                              : 'No live subreddit consensus votes recorded for this date yet'}
                           </span>
-                          <span className="text-[#52525b]">
-                            {community.total} {community.total === 1 ? 'inspector' : 'inspectors'} · {community.accuracyPct}% accurate
+                          <span className="text-[11px] text-[#8b8d94] mono-nums">
+                            Practice stats isolated
                           </span>
                         </div>
-                        <div className="w-full h-2.5 rounded-[4px] bg-[#f3f4f6] border border-[#e6e8ec] overflow-hidden flex">
-                          <div
-                            className="h-full bg-[#b91c1c]"
-                            style={{ width: `${community.purgePct}%` }}
-                          />
-                          <div
-                            className="h-full bg-[#047857]"
-                            style={{ width: `${community.passPct}%` }}
-                          />
+                      )}
+                    </div>
+
+                    {/* Async Community Signal: Most-Cited Clue Rules (Strictly Post-Verdict Only) */}
+                    {ruleDistribution && (
+                      <div
+                        data-testid="community-rule-signal"
+                        className="pt-2.5 border-t border-[#f0f1f4] space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h3 className="text-[11px] font-bold uppercase tracking-wide text-[#52525b]">
+                            Community Clue Signal · Most-Cited Rules
+                          </h3>
+                          <span className="text-[11px] text-[#8b8d94] mono-nums tabular-nums">
+                            {ruleDistribution.totalCitations}{' '}
+                            {ruleDistribution.totalCitations === 1 ? 'citation' : 'citations'} logged
+                          </span>
                         </div>
-                      </>
-                    ) : (
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                        <span className="font-semibold text-[#52525b]">
-                          {data.isPractice
-                            ? 'Archive Practice — Live subreddit consensus tracks today’s Daily Check'
-                            : 'No live subreddit consensus votes recorded for this date yet'}
-                        </span>
-                        <span className="text-[11px] text-[#8b8d94] mono-nums">
-                          Practice stats isolated
-                        </span>
+
+                        {ruleDistribution.totalCitations > 0 ? (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2">
+                            {ruleDistribution.rules.map((item) => {
+                              const isTop = item.count > 0 && item.count === maxRuleCount;
+                              const userCited = playerCitedRuleSet.has(item.code);
+                              return (
+                                <div
+                                  key={item.code}
+                                  data-testid={`rule-signal-${item.code}`}
+                                  className="space-y-1"
+                                >
+                                  <div className="flex items-center justify-between gap-2 text-[11px] mono-nums tabular-nums">
+                                    <span className="flex items-center gap-1.5 min-w-0 truncate">
+                                      <strong className={isTop ? 'text-[#0f766e]' : 'text-[#18181b]'}>
+                                        {item.code}
+                                      </strong>
+                                      <span className="text-[#52525b] truncate">{item.shortLabel}</span>
+                                      {userCited && (
+                                        <span className="px-1 py-0 text-[10px] font-semibold bg-[#f0fdfa] text-[#0f766e] border border-[#99f6e4] rounded-[3px] shrink-0">
+                                          You
+                                        </span>
+                                      )}
+                                    </span>
+                                    <span
+                                      className={`shrink-0 ${
+                                        item.count > 0 ? 'text-[#18181b] font-semibold' : 'text-[#8b8d94]'
+                                      }`}
+                                    >
+                                      {item.pct}% ({item.count})
+                                    </span>
+                                  </div>
+                                  <div className="w-full h-1.5 rounded-[3px] bg-[#f3f4f6] border border-[#e6e8ec] overflow-hidden">
+                                    <div
+                                      className={`h-full ${
+                                        isTop
+                                          ? 'bg-[#0f766e]'
+                                          : item.count > 0
+                                            ? 'bg-[#52525b]'
+                                            : 'bg-transparent'
+                                      }`}
+                                      style={{ width: `${item.pct}%` }}
+                                    />
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <p className="text-xs text-[#8b8d94]">
+                            No rule citations logged for this date yet — confront a dossier field against R-01–R-06 to contribute to today’s signal.
+                          </p>
+                        )}
                       </div>
                     )}
                   </div>
@@ -912,24 +1098,89 @@ function GameApp() {
                     </div>
                   </div>
 
-                  {/* Spoiler-Free Share Receipt & Practice Archive Actions */}
-                  <div className="px-4 py-3 bg-[#f7f8fa] space-y-2.5">
-                    <div className="flex items-center justify-between">
-                      <h3 className="text-xs font-bold uppercase tracking-wide text-[#52525b]">
+                  {/* Spoiler-Free Share Receipt (Pinned-Thread Reply + Optional Note) */}
+                  <form
+                    onSubmit={handleShareCommentSubmit}
+                    method="POST"
+                    noValidate
+                    aria-labelledby="share-receipt-heading"
+                    className="px-4 py-3 bg-[#f7f8fa] space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <h3
+                        id="share-receipt-heading"
+                        className="text-xs font-bold uppercase tracking-wide text-[#52525b]"
+                      >
                         Spoiler-Free Comment Receipt
                       </h3>
-                      <span className="text-[11px] text-[#8b8d94]">Safe for Reddit comments</span>
+                      <span className="text-[11px] text-[#8b8d94]">
+                        Replies under pinned debrief thread
+                      </span>
                     </div>
+
+                    {/* Optional Single-Line Spoiler-Free Debrief Note */}
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="share-note-input"
+                          className="text-xs font-semibold text-[#18181b]"
+                        >
+                          Debrief Note <span className="font-normal text-[#8b8d94]">(optional)</span>
+                        </label>
+                        <span
+                          data-testid="share-note-counter"
+                          className="text-[11px] text-[#8b8d94] mono-nums tabular-nums"
+                        >
+                          {shareNote.length}/{SHARE_NOTE_MAX_LENGTH}
+                        </span>
+                      </div>
+                      <p id="share-note-hint" className="text-[11px] text-[#52525b]">
+                        Single line, max {SHARE_NOTE_MAX_LENGTH} chars. Keep it spoiler-free (no verdict words, suspect names, or R-01–R-06 codes).
+                      </p>
+                      <input
+                        ref={shareNoteInputRef}
+                        id="share-note-input"
+                        name="shareNote"
+                        type="text"
+                        value={shareNote}
+                        onChange={(e) => handleShareNoteChange(e.target.value)}
+                        onBlur={handleShareNoteBlur}
+                        disabled={sharingComment || verdict.commentShared}
+                        maxLength={SHARE_NOTE_MAX_LENGTH}
+                        enterKeyHint="send"
+                        aria-invalid={shareNoteError ? 'true' : 'false'}
+                        aria-describedby={
+                          shareNoteError ? 'share-note-hint share-note-error' : 'share-note-hint'
+                        }
+                        placeholder="Which clue tipped you off? (optional, no spoilers)"
+                        data-testid="share-note-input"
+                        className={`w-full h-10 sm:h-9 px-3 rounded-[6px] bg-white border text-base sm:text-xs text-[#18181b] placeholder:text-[#8b8d94] disabled:bg-[#f3f4f6] disabled:text-[#52525b] ${
+                          shareNoteError
+                            ? 'border-[#b91c1c] bg-[#fef2f2]'
+                            : 'border-[#e6e8ec] focus:border-[#0f766e]'
+                        }`}
+                      />
+                      {shareNoteError && (
+                        <p
+                          id="share-note-error"
+                          data-testid="share-note-error"
+                          className="text-xs text-[#b91c1c] font-medium"
+                        >
+                          <span aria-hidden="true">! </span>
+                          Error: {shareNoteError}
+                        </p>
+                      )}
+                    </div>
+
                     <pre
                       data-testid="receipt-preview"
                       className="p-2.5 rounded-[4px] bg-white border border-[#e6e8ec] text-xs mono-nums text-[#18181b] whitespace-pre-wrap break-words m-0"
                     >
-                      {verdict.receiptText}
+                      {displayedReceiptText}
                     </pre>
                     <div className="flex flex-wrap items-center gap-2">
                       <button
-                        type="button"
-                        onClick={() => void handleShareComment()}
+                        type="submit"
                         disabled={sharingComment || verdict.commentShared}
                         data-testid="share-comment-btn"
                         className={`h-9 px-3.5 rounded-[6px] text-xs font-semibold ${
@@ -939,14 +1190,16 @@ function GameApp() {
                         }`}
                       >
                         {verdict.commentShared
-                          ? 'Posted to Reddit Thread ✓'
+                          ? verdict.sharedToPinnedThread
+                            ? 'Replied to Pinned Thread ✓'
+                            : 'Posted to Reddit Thread ✓'
                           : sharingComment
                             ? 'Posting...'
-                            : 'Post Receipt to Thread'}
+                            : 'Post Receipt to Pinned Thread'}
                       </button>
                       <button
                         type="button"
-                        onClick={() => void handleCopyReceipt()}
+                        onClick={() => void handleCopyReceipt(displayedReceiptText)}
                         data-testid="copy-receipt-btn"
                         className="h-9 px-3 rounded-[6px] bg-white border border-[#e6e8ec] hover:border-[#0f766e] text-xs font-semibold text-[#18181b] cursor-pointer"
                       >
@@ -974,7 +1227,7 @@ function GameApp() {
                         </button>
                       )}
                     </div>
-                  </div>
+                  </form>
                 </section>
               )
             )}

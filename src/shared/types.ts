@@ -141,6 +141,9 @@ export interface VerdictResult {
   receiptText: string;
   commentShared: boolean;
   sharedCommentId?: string;
+  sharedNote?: string;
+  sharedToPinnedThread?: boolean;
+  pinnedCommentId?: string;
 }
 
 export interface PublicSessionState {
@@ -158,6 +161,18 @@ export interface PublicSessionState {
   verdict?: VerdictResult;
 }
 
+export interface RuleCitationStat {
+  code: RuleCode;
+  shortLabel: string;
+  count: number;
+  pct: number;
+}
+
+export interface CommunityRuleDistribution {
+  totalCitations: number;
+  rules: RuleCitationStat[];
+}
+
 export interface CommunityStats {
   total: number;
   passCount: number;
@@ -165,6 +180,11 @@ export interface CommunityStats {
   passPct: number;
   purgePct: number;
   accuracyPct: number;
+  /**
+   * Strictly populated only after the inspector completes the verdict (spoiler-safe).
+   * Always omitted on /api/splash and unsolved /api/daily responses.
+   */
+  ruleDistribution?: CommunityRuleDistribution;
 }
 
 export interface UserStats {
